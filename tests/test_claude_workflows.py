@@ -35,9 +35,16 @@ def test_pr_review_and_ci_workflow_contract() -> None:
     assert 'CI_WORKFLOW_NAME: "CI"' in review_text
     assert "[skip pr-review]" in review_text
     assert "anthropics/claude-code-action@v1" in review_text
+    assert "--model claude-opus-5-5 --effort high --advisor opus" in review_text
+    assert 'settings: \'{"advisorModel": "opus"}\'' in review_text
+    assert "--permission-mode default" in review_text
+    assert '--disallowedTools "Agent,Task"' in review_text
+    assert "Fail when review produced no verdict" in review_text
 
     prompt_text = prompt_md.read_text(encoding="utf-8")
     assert "repo-examples/quant-trading-examples" in prompt_text
     assert "pr_review_output.json" in prompt_text
     assert "APPROVED" in prompt_text
     assert "CHANGES_REQUESTED" in prompt_text
+    assert "Advisor Mode Guidance" in prompt_text
+    assert "run_in_background" in prompt_text
