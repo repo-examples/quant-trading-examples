@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **PR Review Workflow Opus Advisor Mode & Headless CI Hardening (`v1.2.0`)**: Upgraded `.github/workflows/pr-review.yml` and `.github/workflows/prompts/pr-review.md` to enable Claude Opus 5.5 (High) + Opus Advisor Mode (`--advisor opus`, `settings: '{"advisorModel": "opus"}'`), backported `v1.1.0` headless CI hardening (`--permission-mode default`, `--disallowedTools "Agent,Task"`, synchronous foreground execution, and missing-verdict fail-fast PR comment guard), and expanded `tests/test_claude_workflows.py`.
+
 ### Added
 - **Claude Code Review & CI Workflows (`.github/workflows/`)**:
   - `ci.yml`: Automated `CI` workflow running `ruff check src tests`, `pytest -v`, and `quantlab dashboard --check` on Python 3.11.
