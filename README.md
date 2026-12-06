@@ -105,8 +105,31 @@ uv run quantlab transpile --expr "(close - EMA(close, 20)) / Max(Stdev(close, 20
 # Run headless self-verification of all 4 quadrants and SPEC-QUANT-LOAD-01 loading telemetry
 uv run quantlab dashboard --check
 
-# Launch live interactive Streamlit web app on http://localhost:8501
+# Launch live interactive Streamlit web app on http://localhost:8501 (4-Quadrant Diagnostics + 5-Tab ITC Studio)
 uv run quantlab dashboard
+```
+
+### 6. Into The Cryptoverse (ITC) 35-Indicator Suite & Strategy CLI
+
+```powershell
+# List all 35 ITC indicators across Cycle, Cross-Asset, On-Chain, FRED Macro & Social Risk
+uv run quantlab indicators --category itc
+
+# Display the 13-asset ITC Multi-Asset Risk Dashboard Table
+uv run quantlab itc risk-table
+
+# Run the Dynamic Risk-Based DCA Backtester (with optional --causal walk-forward risk mode)
+uv run quantlab itc dca --contribution 100 --cadence-days 7 --fee-bps 10 --causal
+
+# Generate a staggered Risk-Band Exit Strategy Ladder
+uv run quantlab itc exit-ladder --units 1.5
+
+# Run Modern Portfolio Theory (MPT) Optimization & Portfolio Weighted Risk
+uv run quantlab itc mpt --symbols BTC-USD,ETH-USD,SOL-USD,ADA-USD,LINK-USD
+
+# Transpile any multi-band or FRED-backed ITC indicator to TradingView Pine Script v6
+uv run quantlab transpile --indicator ITC_BullMarketSupportBand
+uv run quantlab transpile --indicator ITC_NetLiquidity
 ```
 
 ---

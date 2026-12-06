@@ -21,6 +21,13 @@ from quantlab.dashboard.chart_help import (
     render_chart_header,
     render_chart_help_popover_html,
 )
+from quantlab.dashboard.itc_studio import (
+    ITC_CHART_HELP_REGISTRY,
+    SPEC_ITC_ID,
+    ITCStudioBundle,
+    build_itc_studio_bundle,
+    render_itc_studio_view,
+)
 from quantlab.dashboard.loading_state import (
     SPEC_ID,
     PipelineCancelledError,
@@ -54,7 +61,7 @@ from quantlab.data.loader import (
     validate_minimum_proof_bars,
 )
 from quantlab.indicators.custom_examples import reconstruct_phase_space_3d
-from quantlab.indicators.registry import get_registry
+from quantlab.indicators.registry import IndicatorSpec, get_registry
 from quantlab.proofs.dsp import DSPResult, identify_pareto_frontier
 from quantlab.proofs.stats_gate import (
     ProofSuiteResult,
@@ -79,9 +86,12 @@ __all__ = [
     "CHART_HELP_REGISTRY",
     "DARK_BG",
     "HIGHER_TIMEFRAME_PILLS",
+    "ITC_CHART_HELP_REGISTRY",
+    "ITCStudioBundle",
     "MIN_PROOF_BARS",
     "SPEC_HELP_ID",
     "SPEC_ID",
+    "SPEC_ITC_ID",
     "SPEC_TF_ID",
     "SPEC_TV_ID",
     "UI_TIMEFRAMES",
@@ -97,6 +107,7 @@ __all__ = [
     "build_dashboard_bundle_with_telemetry",
     "build_dashboard_state",
     "build_initial_telemetry",
+    "build_itc_studio_bundle",
     "build_lightweight_charts_canvas_html",
     "build_loading_theme_css",
     "build_q1_figures",
@@ -537,6 +548,8 @@ def build_q1_figures(
     overlay: bool = False,
     phase_delay: int = 3,
     show_title: bool = False,
+    spec: IndicatorSpec | None = None,
+    bands: dict[str, np.ndarray] | None = None,
 ) -> tuple[go.Figure, go.Figure]:
     """Build Q1 Figures: (1) OHLCV + Indicator Canvas and (2) 3D Takens Phase-Space Attractor."""
     df = dataset.df
@@ -577,6 +590,21 @@ def build_q1_figures(
             row=1,
             col=1,
         )
+        if spec is not None and bands and spec.band_plots:
+            for bp in spec.band_plots:
+                if bp.key in bands:
+                    dash_val = bp.style if bp.style in ("dash", "dot") else ("dash" if bp.style == "dashed" else ("dot" if bp.style == "dotted" else "solid"))
+                    fig_ohlcv.add_trace(
+                        go.Scatter(
+                            x=df.index,
+                            y=bands[bp.key],
+                            mode="lines",
+                            name=bp.label,
+                            line={"color": bp.color, "width": max(1, bp.linewidth), "dash": dash_val},
+                        ),
+                        row=1,
+                        col=1,
+                    )
         fig_ohlcv.add_trace(
             go.Scatter(
                 x=df.index,
@@ -588,6 +616,8 @@ def build_q1_figures(
             row=2,
             col=1,
         )
+        if spec is not None and spec.log_scale:
+            fig_ohlcv.update_yaxes(type="log", row=1, col=1)
     else:
         fig_ohlcv.add_trace(
             go.Scatter(
@@ -600,6 +630,26 @@ def build_q1_figures(
             row=2,
             col=1,
         )
+        if spec is not None and bands and spec.band_plots:
+            for bp in spec.band_plots:
+                if bp.key in bands:
+                    dash_val = "dash" if bp.style == "dashed" else ("dot" if bp.style == "dotted" else "solid")
+                    fig_ohlcv.add_trace(
+                        go.Scatter(
+                            x=df.index,
+                            y=bands[bp.key],
+                            mode="lines",
+                            name=bp.label,
+                            line={"color": bp.color, "width": max(1, bp.linewidth), "dash": dash_val},
+                        ),
+                        row=2,
+                        col=1,
+                    )
+        if spec is not None and spec.risk_scale:
+            fig_ohlcv.add_hline(y=0.2, line_dash="dash", line_color=EMERALD, opacity=0.55, row=2, col=1)
+            fig_ohlcv.add_hline(y=0.5, line_dash="dash", line_color=SLATE, opacity=0.55, row=2, col=1)
+            fig_ohlcv.add_hline(y=0.8, line_dash="dash", line_color=MAGENTA, opacity=0.55, row=2, col=1)
+            fig_ohlcv.update_yaxes(range=[-0.03, 1.05], row=2, col=1)
     fig_ohlcv.update_layout(xaxis_rangeslider_visible=False)
     _apply_dark_theme(
         fig_ohlcv,
@@ -1074,7 +1124,11 @@ def build_dashboard_bundle(
     _check_cancel(telemetry)
     t_stage4 = time.perf_counter()
     try:
-        all_specs = registry.list_all()
+        core_specs = registry.list_core()
+        if active_spec.name not in {s.name for s in core_specs}:
+            all_specs = [*core_specs, active_spec]
+        else:
+            all_specs = core_specs
         preliminary: list[ProofSuiteResult] = []
         for s in all_specs:
             _check_cancel(telemetry)
@@ -1092,6 +1146,7 @@ def build_dashboard_bundle(
         all_proofs = _update_pareto_results(preliminary)
         proof_map = {p.indicator_name.lower(): p for p in all_proofs}
         active_proof = proof_map.get(active_spec.name.lower(), active_prelim)
+        active_bands = active_spec.evaluate_bands(dataset.df)
 
         if custom_expr and custom_expr.strip():
             transpilation = transpile_to_pine_v6(
@@ -1112,6 +1167,8 @@ def build_dashboard_bundle(
             active_proof,
             overlay=active_spec.overlay,
             show_title=False,
+            spec=active_spec,
+            bands=active_bands,
         )
         fig_q2_ent, fig_q2_surr = build_q2_figures(dataset, active_proof, show_title=False)
         fig_q3_ic, fig_q3_wass, fig_q3_dsp = build_q3_figures(
@@ -1216,12 +1273,19 @@ def run_dashboard_self_check() -> dict[str, object]:
         if len(c_pts) == 80 and len(i_pts) == 80 and isinstance(c_pts[0]["time"], str):
             verified_tfs.append(htf)
 
+    itc_studio = build_itc_studio_bundle(bundle.dataset, allow_network=False, seed=42)
+    itc_count = len(get_registry().list_all("itc"))
+
     return {
         "status": "ok",
         "loading_spec_id": final_snap.spec_id,
         "tv_chart_spec_id": SPEC_TV_ID,
         "timeframe_spec_id": SPEC_TF_ID,
         "chart_help_spec_id": SPEC_HELP_ID,
+        "itc_spec_id": SPEC_ITC_ID,
+        "itc_indicators_registered": itc_count,
+        "itc_risk_table_assets": len(itc_studio.risk_table),
+        "itc_studio_verified": True,
         "telemetry_snapshots_count": len(snapshots),
         "telemetry_stages_verified": len(final_snap.stages),
         "final_progress_pct": final_snap.overall_progress_pct,
@@ -1561,7 +1625,17 @@ def render_streamlit_app() -> None:
     )
 
     reg = get_registry()
-    indicator_names = reg.names()
+
+    workspace_mode = st.radio(
+        "Workspace Mode",
+        options=[
+            "⚛️ QuantLab 4-Quadrant Diagnostics",
+            "🌌 Into The Cryptoverse (ITC) Studio",
+        ],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="ql_workspace_mode",
+    )
 
     # Initialize stateful controls from URL query params on first visit (SPEC-CTRL-TF-02)
     qp = st.query_params
@@ -1627,10 +1701,29 @@ def render_streamlit_app() -> None:
                 step=50,
             )
         )
+        cat_choices = [
+            ("All Indicators", "all"),
+            ("Core Benchmarks (Baseline + Physics)", "core"),
+            ("ITC All (35 Indicators)", "itc"),
+            ("ITC Cycle & Valuation (13)", "itc_cycle"),
+            ("ITC Cross-Asset (6)", "itc_cross_asset"),
+            ("ITC On-Chain (8)", "itc_onchain"),
+            ("ITC FRED Macro (6)", "itc_macro"),
+            ("ITC Social & Master Risk (2)", "itc_social"),
+        ]
+        cat_labels = [c[0] for c in cat_choices]
+        chosen_cat_label = st.selectbox("Indicator Family", cat_labels, index=0)
+        chosen_cat_key = dict(cat_choices)[chosen_cat_label]
+        if chosen_cat_key == "core":
+            indicator_names = [s.name for s in reg.list_core()]
+        else:
+            indicator_names = reg.names(category=chosen_cat_key)  # type: ignore[arg-type]
+
+        default_ind_idx = indicator_names.index("KalmanFilter") if "KalmanFilter" in indicator_names else 0
         selected_ind = st.selectbox(
             "Active Indicator",
             indicator_names,
-            index=indicator_names.index("KalmanFilter"),
+            index=default_ind_idx,
         )
         n_surr = int(st.slider("Monte Carlo Surrogates", min_value=15, max_value=100, value=30, step=5))
         seed = int(st.number_input("Deterministic Seed", value=default_seed_val, step=1))
@@ -1644,6 +1737,23 @@ def render_streamlit_app() -> None:
         qp["provider"] = provider
         qp["symbol"] = symbol
         qp["tf"] = timeframe
+
+    if workspace_mode == "🌌 Into The Cryptoverse (ITC) Studio":
+        itc_dataset = fetch_ohlcv(
+            symbol=symbol,
+            provider=provider,  # type: ignore[arg-type]
+            timeframe=timeframe,
+            bars=bars,
+            seed=seed,
+            fallback_to_synthetic=True,
+        )
+        render_itc_studio_view(
+            st,
+            dataset=itc_dataset,
+            provider=provider,  # type: ignore[arg-type]
+            seed=seed,
+        )
+        return
 
     current_params = (provider, symbol, timeframe, bars, selected_ind, n_surr, seed)
     last_params = st.session_state.get("ql_last_params")
