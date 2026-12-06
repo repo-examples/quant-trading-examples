@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import sympy as sp
@@ -11,9 +12,13 @@ from quantlab.indicators.registry import (
     RMA,
     SMA,
     WMA,
+    BandFillSpec,
+    BandPlotSpec,
     Change,
+    ExternalSeries,
     Highest,
     IndicatorSpec,
+    InputSource,
     Lag,
     Lowest,
     Nz,
@@ -77,6 +82,13 @@ f_rolling_entropy(series float src, simple int win, simple int bins) =>
 """
 
 
+def _sanitize_pine_ident(raw: str, prefix: str = "ext_") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", raw).strip("_").lower()
+    if not cleaned:
+        cleaned = "series"
+    return f"{prefix}{cleaned}"
+
+
 class PineV6Transpiler:
     """Recursive AST compiler translating SymPy expressions into TradingView Pine Script v6."""
 
@@ -88,6 +100,29 @@ class PineV6Transpiler:
         if allowed_symbols:
             self.allowed_symbols.update(allowed_symbols)
         self.uses_rolling_entropy = False
+        # (tv_symbol, timeframe) -> pine_var_name
+        self.external_series: dict[tuple[str, str], str] = {}
+        # source_title -> pine_var_name
+        self.input_sources: dict[str, str] = {}
+
+    def _register_external_series(self, tv_symbol: str, timeframe: str) -> str:
+        key = (tv_symbol, timeframe)
+        if key not in self.external_series:
+            base = _sanitize_pine_ident(tv_symbol, prefix="ext_")
+            candidate = base
+            idx = 2
+            existing_names = set(self.external_series.values())
+            while candidate in existing_names:
+                candidate = f"{base}_{idx}"
+                idx += 1
+            self.external_series[key] = candidate
+        return self.external_series[key]
+
+    def _register_input_source(self, src_name: str) -> str:
+        if src_name not in self.input_sources:
+            var_name = _sanitize_pine_ident(src_name, prefix="src_")
+            self.input_sources[src_name] = var_name
+        return self.input_sources[src_name]
 
     def compile_expr(self, expr: sp.Basic) -> str:
         """Recursively compile a SymPy AST node into a Pine Script v6 expression string."""
@@ -168,11 +203,20 @@ class PineV6Transpiler:
             return f"math.pow({b_str}, {e_str})"
 
         # Custom QuantLab Time-Series AST Functions
+        if isinstance(expr, ExternalSeries):
+            tv_sym = str(expr.args[0])
+            tf_str = str(expr.args[1]) if len(expr.args) >= 2 else "D"
+            return self._register_external_series(tv_sym, tf_str)
+
+        if isinstance(expr, InputSource):
+            src_name = str(expr.args[0])
+            return self._register_input_source(src_name)
+
         if isinstance(expr, Lag):
             src, lag_n = expr.args
             src_str = self.compile_expr(src)
             lag_str = self._compile_int_arg(lag_n)
-            if isinstance(src, sp.Symbol):
+            if isinstance(src, sp.Symbol) or src_str.isidentifier():
                 return f"nz({src_str}[{lag_str}], {src_str})"
             return f"nz(({src_str})[{lag_str}], {src_str})"
 
@@ -277,7 +321,6 @@ class PineV6Transpiler:
         pairs = list(pw.args)
         if not pairs:
             raise TranspilationError("Empty Piecewise node cannot be transpiled")
-        # Build right-to-left ternary chain
         last_expr, _ = pairs[-1]
         acc = self.compile_expr(last_expr)
         for val_expr, cond_expr in reversed(pairs[:-1]):
@@ -300,16 +343,28 @@ def transpile_to_pine_v6(
     proof_result: ProofSuiteResult | None = None,
 ) -> TranspilationArtifact:
     """Compile an IndicatorSpec, SymPy Expr, or formula string into Pine Script v6 + Research Card."""
+    band_asts: dict[str, sp.Expr] = {}
+    band_plots: tuple[BandPlotSpec, ...] = ()
+    band_fills: tuple[BandFillSpec, ...] = ()
+    risk_scale = False
+    is_causal = True
+    external_feeds: tuple[str, ...] = ()
+
     if isinstance(spec_or_expr, IndicatorSpec):
         spec = spec_or_expr
         resolved_params = spec.resolve_params(params)
         sym_expr = spec.symbolic_ast(**resolved_params)
         recs = spec.state_recurrences(**resolved_params)
+        band_asts = spec.band_symbolic_asts(**resolved_params)
+        band_plots = spec.band_plots
+        band_fills = spec.band_fills
+        risk_scale = spec.risk_scale
+        is_causal = spec.is_causal
+        external_feeds = spec.external_feeds
         ind_name = spec.name
         ind_title = spec.title
         ind_overlay = spec.overlay
     elif isinstance(spec_or_expr, str):
-        # Check if string is a registered indicator name first
         reg = get_registry()
         try:
             spec = reg.get(spec_or_expr)
@@ -334,7 +389,7 @@ def transpile_to_pine_v6(
     allowed_syms = set(BUILTIN_PINE_SERIES) | set(resolved_params.keys()) | {r.state_name for r in recs}
     transpiler = PineV6Transpiler(allowed_symbols=allowed_syms)
 
-    # Compile recurrences first so helper flags (like RollingEntropy) are detected
+    # Compile recurrences first so helper flags & external feeds are discovered
     compiled_recurrences: list[tuple[SymbolicRecurrence, str, str]] = []
     for rec in recs:
         init_node = sp.sympify(rec.init_expr)
@@ -343,6 +398,10 @@ def transpile_to_pine_v6(
         compiled_recurrences.append((rec, init_str, upd_str))
 
     signal_expr_str = transpiler.compile_expr(sym_expr)
+
+    compiled_bands: dict[str, str] = {}
+    for b_key, b_expr in band_asts.items():
+        compiled_bands[b_key] = transpiler.compile_expr(b_expr)
 
     lines: list[str] = [
         "//@version=6",
@@ -355,9 +414,25 @@ def transpile_to_pine_v6(
         lines.append("// --- Symbolic Model Parameters ---")
         for p_name, p_val in resolved_params.items():
             if isinstance(p_val, int) and not isinstance(p_val, bool):
-                lines.append(f'int {p_name} = input.int({p_val}, "{p_name}", minval=1)')
+                min_v = 1 if p_val >= 1 else 0
+                lines.append(f'int {p_name} = input.int({p_val}, "{p_name}", minval={min_v})')
             else:
                 lines.append(f'float {p_name} = input.float({float(p_val):.6g}, "{p_name}")')
+        lines.append("")
+
+    if transpiler.input_sources:
+        lines.append("// --- Configurable External Input Sources ---")
+        for src_title, var_name in transpiler.input_sources.items():
+            lines.append(f'float {var_name} = input.source(close, title="{src_title} (External Feed)")')
+        lines.append("")
+
+    if transpiler.external_series:
+        lines.append("// --- External Multi-Asset, On-Chain & FRED Macro Data Feeds ---")
+        for (tv_sym, tf_str), var_name in transpiler.external_series.items():
+            lines.append(
+                f'float {var_name} = request.security("{tv_sym}", "{tf_str}", close, '
+                "gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)"
+            )
         lines.append("")
 
     if transpiler.uses_rolling_entropy:
@@ -373,17 +448,53 @@ def transpile_to_pine_v6(
             lines.append(f"{rec.state_name} := {upd_str}")
         lines.append("")
 
-    lines.extend(
-        [
-            "// --- Symbolic AST Evaluation ---",
-            f"float ql_signal = {signal_expr_str}",
-            "",
-            "// --- Visualization ---",
-            f'plot(ql_signal, title="{ind_name}", color=color.new(#00F5D4, 0), linewidth=2)',
-        ]
-    )
-    if not ind_overlay:
-        lines.append('hline(0.0, title="Zero Equilibrium", color=color.new(#8892B0, 60), linestyle=hline.style_dashed)')
+    lines.append("// --- Symbolic AST Evaluation ---")
+    lines.append(f"float ql_signal = {signal_expr_str}")
+
+    band_var_map: dict[str, str] = {}
+    for b_key, b_compiled in compiled_bands.items():
+        b_var = _sanitize_pine_ident(b_key, prefix="band_")
+        band_var_map[b_key] = b_var
+        lines.append(f"float {b_var} = {b_compiled}")
+
+    lines.extend(["", "// --- Visualization ---"])
+
+    if risk_scale:
+        lines.append(
+            "color ql_risk_color = color.from_gradient(ql_signal, 0.0, 1.0, "
+            "color.new(#2563EB, 0), color.new(#EF4444, 0))"
+        )
+        lines.append(f'plot(ql_signal, title="{ind_name}", color=ql_risk_color, linewidth=2)')
+        lines.append('hline(0.0, title="Min Risk 0.0", color=color.new(#2563EB, 65), linestyle=hline.style_dotted)')
+        lines.append('hline(0.2, title="Deep Value 0.2", color=color.new(#10B981, 55), linestyle=hline.style_dashed)')
+        lines.append('hline(0.5, title="Fair Value 0.5", color=color.new(#94A3B8, 55), linestyle=hline.style_dashed)')
+        lines.append('hline(0.8, title="High Risk 0.8", color=color.new(#F97316, 50), linestyle=hline.style_dashed)')
+        lines.append('hline(1.0, title="Max Risk 1.0", color=color.new(#EF4444, 55), linestyle=hline.style_dotted)')
+    else:
+        lines.append(f'plot(ql_signal, title="{ind_name}", color=color.new(#00F5D4, 0), linewidth=2)')
+        if not ind_overlay:
+            lines.append(
+                'hline(0.0, title="Zero Equilibrium", color=color.new(#8892B0, 60), linestyle=hline.style_dashed)'
+            )
+
+    # Emit secondary multi-band plots & fills
+    plot_id_map: dict[str, str] = {}
+    if band_plots:
+        for bp in band_plots:
+            if bp.key in band_var_map:
+                b_var = band_var_map[bp.key]
+                pid = bp.plot_id or _sanitize_pine_ident(bp.key, prefix="p_")
+                plot_id_map[bp.key] = pid
+                lines.append(
+                    f'{pid} = plot({b_var}, title="{bp.label}", '
+                    f"color=color.new({bp.color}, 0), linewidth={bp.linewidth})"
+                )
+        for bf in band_fills:
+            if bf.band_a in plot_id_map and bf.band_b in plot_id_map:
+                lines.append(
+                    f'fill({plot_id_map[bf.band_a]}, {plot_id_map[bf.band_b]}, '
+                    f'color={bf.pine_color}, title="{bf.title}")'
+                )
 
     pine_code = "\n".join(lines) + "\n"
     latex_str = sp.latex(sym_expr)
@@ -396,6 +507,9 @@ def transpile_to_pine_v6(
         params=resolved_params,
         recurrences=recs,
         proof_result=proof_result,
+        is_causal=is_causal,
+        external_feeds=external_feeds,
+        band_asts=band_asts,
     )
     return TranspilationArtifact(
         indicator_name=ind_name,
@@ -416,10 +530,16 @@ def generate_research_card(
     params: dict[str, int | float] | None = None,
     recurrences: tuple[SymbolicRecurrence, ...] = (),
     proof_result: ProofSuiteResult | None = None,
+    is_causal: bool = True,
+    external_feeds: tuple[str, ...] = (),
+    band_asts: dict[str, sp.Expr] | None = None,
 ) -> str:
     """Render an auditable Markdown Research Card with LaTeX, Proof Gate Scorecard & Pine Script v6."""
+    causality_lbl = "Strict Causal Point-in-Time (Zero Lookahead)" if is_causal else "Full-Sample ITC Visual Fit (Non-Causal Curve/Normalization)"
     md: list[str] = [
         f"# QuantLab Research Card: {title} (`{indicator_name}`)",
+        "",
+        f"**Causality Mode**: {causality_lbl}",
         "",
         "## 1. Symbolic Mathematical Specification",
         "",
@@ -433,10 +553,23 @@ def generate_research_card(
         "",
     ]
 
+    if band_asts:
+        md.append("**Auxiliary Multi-Band Expressions**:")
+        for b_key, b_expr in band_asts.items():
+            md.append(f"- `{b_key}`: `{b_expr}`")
+        md.append("")
+
+    if external_feeds:
+        md.append(f"**External Data Feeds**: {', '.join(f'`{f}`' for f in external_feeds)}")
+        md.append("")
+
     if recurrences:
         md.append("**Causal State-Space Recurrences**:")
         for rec in recurrences:
-            md.append(f"- `{rec.state_name}`: $\\text{{init}} = {sp.latex(sp.sympify(rec.init_expr))}$, update: `$${sp.latex(rec.update_expr)}$$`")
+            md.append(
+                f"- `{rec.state_name}`: $\\text{{init}} = {sp.latex(sp.sympify(rec.init_expr))}$, "
+                f"update: `$${sp.latex(rec.update_expr)}$$`"
+            )
         md.append("")
 
     if params:
